@@ -1104,6 +1104,14 @@ public class BoltNetworkExecutor extends Thread {
       if (stream.planMetadata != null)
         stream.planMetadata.put("identifiers", stream.fields);
 
+      // Neo4j's plan is a tree whose root is the ProduceResults operator, and whose "Details" argument names the
+      // identifiers the statement returns. A client that reads the plan to learn what a statement returns - the
+      // neo4j-migrations tool reads exactly that argument - finds neither without them, so the plan carries them
+      // the way Neo4j's does: the root names the returned columns, and the tree has the one child that produced
+      // them. The operator types are ArcadeDB's own, since the engine's plan is not Neo4j's tree.
+      if (stream.planMetadata != null && !stream.fields.isEmpty())
+        addPlanDetails(stream.planMetadata, stream.fields);
+
       if (debug) {
         LogManager.instance().log(this, Level.FINE, "BOLT query fields=%s firstResult=%s", stream.fields,
             stream.firstResult != null ? stream.firstResult.toJSON() : "null");
@@ -2190,6 +2198,34 @@ public class BoltNetworkExecutor extends Thread {
    */
   private String generateBookmark() {
     return BOOKMARK_PREFIX + System.currentTimeMillis();
+  }
+
+  /**
+   * Adds to a Bolt plan the two things a Neo4j client reads the plan for: the "Details" argument, which names the
+   * identifiers the statement returns, and the child operator that produced them.
+   * <p>
+   * Neo4j's root operator is the ProduceResults one and its "Details" is the comma-separated list of the returned
+   * identifiers, so a client that explains a statement to learn what it returns reads that argument (the
+   * neo4j-migrations tool reads it to find the identifier a refactoring query returns). The operator types are
+   * ArcadeDB's own, since the engine's plan is not Neo4j's tree: what a client reads here is the shape and the
+   * names, not a step-for-step port of Neo4j's planner.
+   */
+  private static void addPlanDetails(final Map<String, Object> plan, final List<String> returned) {
+    final String details = String.join(", ", returned);
+
+    @SuppressWarnings("unchecked")
+    final Map<String, Object> args = (Map<String, Object>) plan.get("args");
+    if (args != null)
+      args.put("Details", details);
+
+    final Map<String, Object> child = new LinkedHashMap<>();
+    child.put("operatorType", "ArcadeDB.OpenCypher.ProduceResults");
+    child.put("identifiers", returned);
+    final Map<String, Object> childArgs = new LinkedHashMap<>();
+    childArgs.put("Details", details);
+    child.put("args", childArgs);
+    child.put("children", List.<Map<String, Object>>of());
+    plan.put("children", List.of(child));
   }
 
   /**

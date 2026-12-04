@@ -4,7 +4,7 @@
 
 Certification status of ArcadeDB's Bolt protocol against every official Neo4j driver, per the shared conformance spec ([`spec.yaml`](spec.yaml), epic #4882). Columns are driver language by pinned version ([`driver-versions.md`](driver-versions.md)).
 
-**Last verified:** 2026-12-03 01:54 UTC ([run](https://github.com/shaunpatterson/arcadedb/actions/runs/47014412774))
+**Last verified:** 2026-12-04 04:06 UTC ([run](https://github.com/shaunpatterson/arcadedb/actions/runs/47263125631))
 
 Legend: ✅ pass, ❌ fail, ⚠️ expected-fail / known limitation, ➖ not applicable, ⚪ skipped, `·` not reported. A `·` in a listed Coverage-gaps column means no result for that driver:version.
 

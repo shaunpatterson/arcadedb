@@ -345,10 +345,10 @@ class CypherTypeConversionTest {
   /**
    * Regression test for issue #12400: the text parsing of {@code toInteger()} and {@code toBoolean()} differed from
    * Neo4j 5 on the surrounding whitespace and on the integers out of the 64-bit range. The expected values are the ones
-   * Neo4j 5.26.33 answers (measured for this issue):
+   * Neo4j 5.26.33 answers (measured for this issue), except for the surrounding whitespace of {@code toInteger()}, where
+   * issue #14084 follows Neo4j 2025.10.1:
    * <ul>
-   *   <li>{@code toInteger(' 12 ')} is {@code 12}: the text is trimmed (issue #14084, the reference implementation reads it
-   *   that way)</li>
+   *   <li>{@code toInteger(' 12 ')} is {@code 12}, the text is trimmed (5.26.33 answers {@code null})</li>
    *   <li>{@code toInteger('12.5')} is {@code 12}, a fraction is truncated</li>
    *   <li>{@code toInteger('9223372036854775808')} raises "integer, 9223372036854775808, is too large"</li>
    *   <li>{@code toIntegerOrNull('9223372036854775808')} is {@code null}</li>
@@ -361,7 +361,7 @@ class CypherTypeConversionTest {
     // Regression: #12400
     @Test
     void anIntegerTextIsTrimmed() {
-      // issue #14084: the reference implementation reads the text with the surrounding whitespace trimmed away
+      // issue #14084: Neo4j 2025.10.1 reads the text with the surrounding whitespace trimmed away
       assertThat(single("RETURN toInteger(' 12 ') AS r")).isEqualTo(12L);
       assertThat(single("RETURN toInteger('\\t12\\n') AS r")).isEqualTo(12L);
       assertThat(single("RETURN toInteger(' 12.5 ') AS r")).isEqualTo(12L);

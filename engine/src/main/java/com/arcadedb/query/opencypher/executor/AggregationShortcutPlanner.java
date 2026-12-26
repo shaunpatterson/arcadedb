@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -65,9 +66,9 @@ import com.arcadedb.query.opencypher.executor.operators.ExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
-import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.operators.VarLengthExpand;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.DistinctEndpointCountStep;
 import com.arcadedb.query.opencypher.executor.steps.CountChainedEdgesStep;
@@ -88,6 +89,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Property;
@@ -705,13 +707,14 @@ final class AggregationShortcutPlanner {
 
   /**
    * Replaces the rows of {@code MATCH (a)-[:T*0|1..k]->(b) [WHERE b <> a] RETURN count(DISTINCT b)}, walked through a Graph
-   * Analytical View, with a {@link DistinctEndpointCountStep} that counts the end vertices while the walks run (issue #10548):
+   * Analytical View (issue #10548) or the records (issue #15730), with a {@link DistinctEndpointCountStep} that counts the end
+   * vertices while the walks run:
    * the expansion would otherwise build one row per end vertex, the filter test each, and the aggregation hash them.
    * <p>
    * Only where nothing but that count reads the rows: the statement is the MATCH and the RETURN, the RETURN is one
-   * {@code count(DISTINCT)} of one end of the expansion, and the physical plan is the {@link GAVVarLengthExpand} itself or a
-   * filter over it testing nothing but {@code b <> a} between its two ends. The expansion is then in distinct-endpoint mode,
-   * the only one a {@link GAVVarLengthExpand} has, so each row it would produce is a distinct (start, end) pair.
+   * {@code count(DISTINCT)} of one end of the expansion, and the physical plan is the {@link VarLengthExpand} itself or a
+   * filter over it testing nothing but {@code b <> a} between its two ends and conditions that read only the end the walk reaches,
+   * an inline property map included. The expansion is in distinct-endpoint mode, so each row it would produce is a distinct (start, end) pair.
    *
    * @return the counting step, or null to keep the rows and aggregate them
    */
@@ -727,22 +730,29 @@ final class AggregationShortcutPlanner {
 
     PhysicalOperator root = physicalPlan.getRootOperator();
     boolean excludeSource = false;
-    if (root instanceof FilterOperator filter && filter.getChild() instanceof GAVVarLengthExpand expand) {
-      if (!(filter.getPredicate() instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.NOT_EQUALS
-          || !(comparison.getLeft() instanceof VariableExpression left) || !(comparison.getRight() instanceof VariableExpression right)
-          || !isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
-        return null;
-      excludeSource = true;
+    BooleanExpression endCondition = null;
+    if (root instanceof FilterOperator filter && filter.getChild() instanceof VarLengthExpand expand) {
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(filter.getPredicate()))
+        if (conjunct instanceof ComparisonExpression comparison
+            && comparison.getOperator() == ComparisonExpression.Operator.NOT_EQUALS
+            && comparison.getLeft() instanceof VariableExpression left && comparison.getRight() instanceof VariableExpression right
+            && isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
+          excludeSource = true;
+        else if (WhereClause.collectVariables(conjunct).equals(Set.of(expand.getTargetVariable())))
+          endCondition = endCondition == null ? conjunct :
+              new LogicalExpression(LogicalExpression.Operator.AND, endCondition, conjunct);
+        else
+          return null;
       root = expand;
     }
-    if (!(root instanceof GAVVarLengthExpand expand) || expand.getSourceVariable().equals(expand.getTargetVariable()))
+    if (!(root instanceof VarLengthExpand expand) || !expand.isDistinctEndpoints() || expand.getSourceVariable().equals(expand.getTargetVariable()))
       return null;
     // The counted end is the one the walk reaches, or the one the plan starts it from when it anchored on the other end
     final boolean countSources = expand.getSourceVariable().equals(counted);
     if (!countSources && !expand.getTargetVariable().equals(counted))
       return null;
-    return new DistinctEndpointCountStep(expand, excludeSource, countSources, items.getFirst().getOutputName(), context);
+    return new DistinctEndpointCountStep(endCondition != null ? expand.withEndCondition(endCondition) : expand, excludeSource,
+        countSources, items.getFirst().getOutputName(), context);
   }
 
   private static boolean isPairOfEnds(final DistinctEndpointCountStep.Walk expand, final String left, final String right) {
@@ -828,14 +838,17 @@ final class AggregationShortcutPlanner {
    *   seek, which a selective predicate on the source is better served by;</li>
    *   <li>the view is ready, not stale, and covers every vertex type the two labels can match, so enumerating its nodes
    *   finds every source the label scan would; with no label on the far end, it covers every vertex type (a
-   *   transaction holding changes the view cannot see gets no view at all from the registry).</li>
+   *   transaction holding changes the view cannot see gets no view at all from the registry);</li>
+   *   <li>the statement is not a branch of a UNION next to one that writes, whose nodes come from the records
+   *   (issue #15997).</li>
    * </ul>
    * The walk always starts from the outgoing end of the relationship, where every edge type keeps its adjacency.
    *
    * @return the step producing the pattern's rows, or null to keep the optimizer's plan
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
-    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
+    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null
+        || GraphViewPins.withholdsNodes(context))
       return null;
 
     MatchClause matchClause = null;
@@ -1527,7 +1540,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final TypeIndex index = type.getIndexByProperties(propertyName);
-    if (!(index instanceof RangeIndex) || !index.isReadyForQueries())
+    // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
+    if (!(index instanceof RangeIndex) || !index.isReadyForQueries() || WithoutKeyIndexes.isWithheld(index))
       return null;
     // The metadata is read once (issue #9332) and the whole check is guarded: a concurrent DROP INDEX can take the index
     // away between any two of these reads, and the planner then answers as it does for an index that is not there

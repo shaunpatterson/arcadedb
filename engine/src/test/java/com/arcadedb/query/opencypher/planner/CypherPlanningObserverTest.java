@@ -60,6 +60,12 @@ class CypherPlanningObserverTest extends TestHelper {
       }
 
       @Override
+      public void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+          final LegacyRoute route, final OptimizerDecline decline) {
+        events.add("segment " + segment.firstClause() + ":" + route + ":" + decline);
+      }
+
+      @Override
       public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
         events.add("gateless:" + site);
       }
@@ -79,14 +85,82 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n) RETURN n");
-    assertThat(events).containsExactly("routed:UNLABELLED_ANCHOR:null:false");
+    rows("OPTIONAL MATCH (n) RETURN n");
+    assertThat(events).containsExactly("routed:OPTIONAL_MATCH:null:false");
   }
 
   @Test
   void hearsTheOptimizerDecline() {
-    rows("MATCH (a:A)-[:R]->(b) RETURN b");
-    assertThat(events).containsExactly("routed:null:UNLABELLED_NODE_FROM_LABEL_SCAN:false");
+    rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
+    assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
+  }
+
+  /** A statement planned by its runs of MATCH clauses (#15769): the route of each run, then the plan of the runs, with no route. */
+  @Test
+  void hearsTheRouteOfEachRunOfMatchClauses() {
+    rows("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) WITH b UNWIND [1] AS x MATCH (c:A) RETURN b, c");
+    assertThat(events).containsExactly("segment 0:null:null", "segment 2:null:null", "segment 5:null:null", "routed:null:null:true");
+  }
+
+  /** None of its runs planned, the statement keeps the gate's route. */
+  @Test
+  void aStatementWithNoRunPlannedKeepsTheGateRoute() {
+    rows("UNWIND [1] AS x MATCH (c:A)-[:R]->(d), (c:B) RETURN d");
+    assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
+  }
+
+  /** The runs of a statement that writes are planned too (#15799), up to its first write. */
+  @Test
+  void hearsTheRouteOfEachRunOfAStatementThatWrites() {
+    write("UNWIND [0, 1] AS x MATCH (c:A {id: x}) SET c.w = x WITH c MATCH (c)-[:R]->(d) RETURN d");
+    assertThat(events).containsExactly("segment 1:null:null", "segment 4:MATCH_AFTER_WRITE:null", "routed:null:null:true");
+
+    events.clear();
+    write("MATCH (a:A) WITH a SET a.w = 1");
+    assertThat(events).containsExactly("segment 0:null:null", "routed:null:null:true");
+
+    // a DELETE behind a WITH too (#15960)
+    events.clear();
+    write("UNWIND [0] AS x MATCH (c:A {id: x}) WITH c DETACH DELETE c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+
+    // none of its runs planned, the statement keeps the gate's route
+    events.clear();
+    write("UNWIND [1] AS x MATCH (c:A {id: x}) FOREACH (y IN [c] | SET y.w = x)");
+    assertThat(events).containsExactly("segment 1:WRITES_IN_A_BODY:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+  }
+
+  /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
+  @Test
+  void aRangeFromTheInputRowNamesItsRoute() {
+    database.command("sql", "CREATE PROPERTY A.id INTEGER");
+    database.command("sql", "CREATE INDEX ON A (id) NOTUNIQUE");
+    rows("UNWIND [0, 1] AS x MATCH (c:A) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:RANGE_FROM_THE_INPUT_ROW:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+
+    // without an ordered index the bound is a filter of the optimizer's join
+    events.clear();
+    rows("UNWIND [0, 1] AS x MATCH (c:B) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+  }
+
+  /**
+   * A part with no node of the input rows whose predicate may answer differently each time keeps the steps, which evaluate it once per
+   * candidate of each input row (#15778). A value computed from the row is evaluated once per row by the join.
+   */
+  @Test
+  void aFreePartWithAPredicateThatMayAnswerDifferentlyNamesTheDecline() {
+    rows("UNWIND [1, 2] AS x MATCH (c:A) WHERE c.id = toInteger(rand() * 3) RETURN c");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:MATCH_AFTER_NON_MATCH:null:false");
+
+    events.clear();
+    rows("UNWIND [1, 2] AS x MATCH (c:A {id: toInteger(x)}) RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+
+    events.clear();
+    rows("UNWIND [1, 2] AS x MATCH (c:A {id: x}) WHERE c.id = x RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
   }
 
   @Test
@@ -113,6 +187,16 @@ class CypherPlanningObserverTest extends TestHelper {
     final List<Object> observed = rows(query);
     CypherPlanningObserver.install(null);
     assertThat(rows(query)).isEqualTo(observed).hasSize(3);
+  }
+
+  /** Runs a statement that writes, and takes back what it wrote. */
+  private void write(final String query) {
+    database.begin();
+    try {
+      database.command("opencypher", query).close();
+    } finally {
+      database.rollback();
+    }
   }
 
   private List<Object> rows(final String query) {

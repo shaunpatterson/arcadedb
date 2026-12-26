@@ -23,14 +23,17 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.backup.AutoBackupSchedulerPlugin;
+import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
+import io.micrometer.core.instrument.Metrics;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +51,7 @@ import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -284,6 +288,30 @@ class CorruptDatabaseFilesIT {
     }
 
     /**
+     * Issue #15083: the drop of an unreadable database is a drop like the others, so the meters tagged with the name of the
+     * database go with it. It deregistered the database only, and the series stayed in every scrape for the life of the JVM.
+     */
+    @Test
+    void theDropOfAnUnreadableDatabaseTakesItsMetricSeriesWithIt() {
+      final ServerControlPlane controlPlane = registeredClosedAndUnreadable();
+      try {
+        new MicrometerQueryMetricsRecorder(getServer(0)).record("drop15083", TARGET, "sql", "query", 1_000L);
+        assertThat(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", TARGET).timers())
+            .as("precondition: the database has a series").hasSize(1);
+
+        controlPlane.dropDatabase(TARGET);
+
+        assertThat(targetDirectory()).doesNotExist();
+        assertThat(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", TARGET).timers())
+            .as("the series go with the dropped database").isEmpty();
+      } finally {
+        MicrometerQueryMetricsRecorder.invalidateTimerCache();
+        new ArrayList<>(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").meters())
+            .forEach(Metrics.globalRegistry::remove);
+      }
+    }
+
+    /**
      * The open a drop starts with refuses a database somebody else holds, but an unparseable configuration.json fails it before
      * the lock is asked. The drop of an unreadable database asks the lock itself: the files of a database that is open elsewhere
      * are not deleted.
@@ -332,6 +360,48 @@ class CorruptDatabaseFilesIT {
       controlPlane.dropDatabase(TARGET);
       assertThat(targetDirectory()).doesNotExist();
       assertThat(getServer(0).isDatabaseOfServer(TARGET)).isFalse();
+    }
+
+    /**
+     * Issue #14365: the same retry for a database that was healthy and open. Its failed drop deletes the schema with the rest and
+     * leaves the name registered, closed, over a directory that holds no database anymore. The retry must delete what is left
+     * instead of answering that the database does not exist, which left a name that could be neither dropped nor created again
+     * until the server restarted.
+     */
+    @Test
+    void aDropOfAnOpenDatabaseThatLeavesFilesBehindCanBeRetried() {
+      final ArcadeDBServer server = getServer(0);
+      final ServerControlPlane controlPlane = new ServerControlPlane(server);
+      controlPlane.createDatabase(TARGET);
+      assertThat(server.getDatabaseForOperator(TARGET).isOpen()).isTrue();
+
+      final File stuck = new File(targetDirectory(), "stuck");
+      assertThat(stuck.mkdirs()).isTrue();
+      write(new File(stuck, "file"), "x");
+      assumeTrue(stuck.setWritable(false) && !Files.isWritable(stuck.toPath()), "this process deletes from a read-only directory");
+
+      try {
+        assertThatThrownBy(() -> controlPlane.dropDatabase(TARGET)).isInstanceOf(DatabaseOperationException.class);
+
+        assertThat(new File(stuck, "file")).as("what the drop could not delete").exists();
+        assertThat(new File(targetDirectory(), LocalSchema.SCHEMA_FILE_NAME)).as("the schema went with the rest").doesNotExist();
+        assertThat(server.isDatabaseOfServer(TARGET)).as("still a database of the server").isTrue();
+        // no database is created in what is left, by an operator or by a client
+        assertThatThrownBy(() -> server.getDatabaseForOperator(TARGET)).isInstanceOf(DatabaseNotFoundException.class);
+        assertThat(new File(targetDirectory(), LocalSchema.SCHEMA_FILE_NAME)).doesNotExist();
+      } finally {
+        stuck.setWritable(true);
+      }
+
+      controlPlane.dropDatabase(TARGET);
+      assertThat(targetDirectory()).doesNotExist();
+      assertThat(server.isDatabaseOfServer(TARGET)).isFalse();
+
+      // and the name is free again
+      controlPlane.createDatabase(TARGET);
+      assertThat(server.getDatabaseForOperator(TARGET).isOpen()).isTrue();
+      controlPlane.dropDatabase(TARGET);
+      assertThat(targetDirectory()).doesNotExist();
     }
 
     @Test

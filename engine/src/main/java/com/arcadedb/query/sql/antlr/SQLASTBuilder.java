@@ -1164,12 +1164,12 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       for (int i = 1; i < ctx.matchPathItem().size(); i++) {
         final SQLParser.MatchPathItemContext itemCtx = ctx.matchPathItem(i);
 
-        // Each path item can have a filter and methods
-        if (itemCtx.matchFilter() != null) {
-          final MatchPathItem pathItem = new MatchPathItem();
-          pathItem.setFilter((MatchFilter) visit(itemCtx.matchFilter()));
-          items.add(pathItem);
-        }
+        // A node written after a dot that no method leads to ({as: a}.out('E').{as: b}) joins nothing: the item it would make has no method, and
+        // planning it failed with a NullPointerException
+        if (itemCtx.matchFilter() != null)
+          throw new CommandSQLParsingException(
+              "A MATCH path item has to be a method ('.out()', '-E->', ...) followed by a node: a node written after a dot has nothing to follow: "
+                  + itemCtx.getText());
 
         // Process methods
         if (CollectionUtils.isNotEmpty(itemCtx.matchMethod())) {
@@ -1210,6 +1210,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         }
       }
     }
+
+    // The origin is what every later step of the planner starts from: a path that begins with a method or an arrow ('-E->{as: a}') has none
+    if (matchExpr.getOrigin() == null)
+      throw new CommandSQLParsingException("A MATCH path has to start with a node, like {as: a}: " + ctx.getText());
 
     matchExpr.setItems(items);
     return matchExpr;
@@ -4955,17 +4959,27 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       indexId.indexName = (Identifier) visit(ctx.identifier());
       indexId.type = IndexIdentifier.Type.INDEX;
     } else if (ctx.INDEXVALUES_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUES_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUES_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUES;
     } else if (ctx.INDEXVALUESASC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESASC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESASC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESASC;
     } else if (ctx.INDEXVALUESDESC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESDESC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESDESC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESDESC;
     }
 
     return indexId;
+  }
+
+  /**
+   * The index name of an {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} token, which the lexer reads as
+   * one token with its prefix: the name is what follows the colon, so the index is looked up by its own name. A back-tick quoted
+   * name is read as a quoted identifier is anywhere else, which is how an index named {@code Type[property]} is written.
+   */
+  private static Identifier indexValuesName(final String tokenText) {
+    final String name = tokenText.substring(tokenText.indexOf(':') + 1);
+    return name.charAt(0) == '`' ? Identifier.quoted(name) : new Identifier(name);
   }
 
   /**

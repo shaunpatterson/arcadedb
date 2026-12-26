@@ -110,6 +110,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   public static final String ARCADEDB_SESSION_ID = "arcadedb-session-id";
 
+  /** The longest an interrupted thread waits for the answer of the rollback it still sends, see {@link #rollback()}. */
+  private static final long INTERRUPTED_ROLLBACK_TIMEOUT_MS = 5_000L;
+
   /**
    * Response header the server sets when the session transaction a request ran in published a COMMIT while that
    * request was executing (issue #8062). Deliberately duplicated as
@@ -127,6 +130,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public static final String ARCADEDB_SESSION_CLOSED = "arcadedb-session-closed";
 
   private final    String                               databaseName;
+  // The name as it is written into a request path: the name never changes, so it is encoded once and not on every request
+  private final    String                               databaseSegment;
   private          BinarySerializer                     serializer;
   private          String                               sessionId;
   private          Database.TRANSACTION_ISOLATION_LEVEL transactionIsolationLevel =
@@ -160,6 +165,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                         final String userPassword, final ContextConfiguration configuration) {
     super(server, port, userName, userPassword, configuration);
     this.databaseName = databaseName;
+    this.databaseSegment = pathSegment(databaseName);
     // Issue #7163: no longer wrapped in a catch that logged and carried on with a NULL serializer. An
     // unresolvable arcadedb.dateImplementation now fails the construction with a ConfigurationException naming
     // the class, which is the better of the two: the degraded path only deferred the failure to the first
@@ -514,6 +520,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       if (provablyNeverSent(e))
         throw new NeedRetryException("Error on transaction begin: the server could not be reached", e);
       throw new TransactionException("Error on transaction begin", e);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction begin", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction begin", e);
     } finally {
@@ -539,7 +548,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   private HttpResponse<String> sendBegin(final String payload) throws IOException, InterruptedException {
     final CONNECTION_STRATEGY strategy = getConnectionStrategy();
     final int maxAttempts = strategy == CONNECTION_STRATEGY.FIXED ? 1 : maxFailoverAttempts();
-    final String command = "begin/" + databaseName;
+    final String command = "begin/" + databaseSegment;
 
     Pair<String, Integer> target = getRoutedServer();
     boolean failedOver = false;
@@ -615,8 +624,17 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     boolean committed = false;
     boolean provenNotApplied = false;
     try {
+      // An interrupted thread sends no commit (issue #16002), which proves it was not applied. The session is still open on the
+      // server, and this method forgets it on its way out: released here, or it would hold its locks until its timeout
+      if (Thread.currentThread().isInterrupted()) {
+        provenNotApplied = true;
+        rollbackQuietly();
+        throw new TransactionException("Error on transaction commit: the thread is interrupted, the commit was not sent",
+            new InterruptedException("Interrupted before sending the commit"));
+      }
+
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("commit", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("commit")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
       HttpResponse<String> response = sendWithWatchdog(request);
@@ -659,6 +677,10 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       committed = true;
     } catch (final NeedRetryException | DuplicatedKeyException | TransactionException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      // INTERRUPTED WHILE WAITING FOR THE ANSWER: THE COMMIT MAY HAVE BEEN APPLIED
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction commit", e);
     } catch (final Exception e) {
       // A CONNECTION THAT COULD NOT BE ESTABLISHED PROVES THE COMMIT NEVER REACHED THE SERVER; ANY OTHER TRANSPORT FAILURE MAY
       // HAVE BEEN RAISED AFTER THE SERVER APPLIED IT
@@ -702,6 +724,13 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       txCreatedRecords.clear();
   }
 
+  /**
+   * Rolls back the server-side transaction.
+   * <p>
+   * The one request an interrupted thread still sends (issue #16002): it releases the session and its locks, which would
+   * otherwise stay on the server until its timeout. The interrupt is put aside for the exchange, waited on for at most
+   * {@link #INTERRUPTED_ROLLBACK_TIMEOUT_MS}, and set again on the way out.
+   */
   public void rollback() {
     checkDatabaseIsOpen();
     stats.txRollbacks.incrementAndGet();
@@ -712,12 +741,15 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (getSessionId() == null)
       return;
 
+    final boolean interrupted = Thread.interrupted();
     try {
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("rollback", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("rollback")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
-      HttpResponse<String> response = sendWithWatchdog(request);
+      HttpResponse<String> response = interrupted ?
+          sendWithWatchdog(request, INTERRUPTED_ROLLBACK_TIMEOUT_MS) :
+          sendWithWatchdog(request);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "rollback transaction");
@@ -727,9 +759,14 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     } catch (final TransactionException e) {
       // THE ONE THROWN ABOVE, WITH THE MAPPED FAILURE AS ITS CAUSE: NOT WRAPPED A SECOND TIME BY THE GENERIC CLAUSE (ISSUE #11387)
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction rollback", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction rollback", e);
     } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
       resetCreatedRecordsIdentity();
       setSessionId(null);
     }
@@ -1178,7 +1215,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     try {
       final HttpRequest httpRequest = addReadConsistencyHeaders(createRequestBuilder("POST",
-          getUrl("vector/" + databaseName + "/" + operation)))
+          getUrl("vector/" + databaseSegment + "/" + operation)))
           .method("POST", HttpRequest.BodyPublishers.ofString(request.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1272,7 +1309,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // No request timeout: on JDK 26+ it covers the whole body, which would cap how long a result may stream.
       // sendStreamed bounds the wait for the headers and then every read of the body instead (issue #8473).
       final HttpRequest request = addReadConsistencyHeaders(
-          createRequestBuilder("POST", getUrl(operation + "/" + databaseName), false))
+          createRequestBuilder("POST", getUrl(operation + "/" + databaseSegment), false))
           .method("POST", HttpRequest.BodyPublishers.ofString(jsonRequest.toString()))
           .header("Content-Type", "application/json")
           .header("Accept", NDJSON_CONTENT_TYPE)
@@ -1383,7 +1420,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                                  final Map<String, Object> params, final boolean requiresLeader,
                                  final Callback callback) {
     checkDatabaseIsOpen();
-    return httpCommand("POST", databaseName, operation, language, payloadCommand, params, requiresLeader, true,
+    return httpCommand("POST", databaseSegment, operation, language, payloadCommand, params, requiresLeader, true,
         callback);
   }
 
@@ -1396,7 +1433,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
    */
   private ResultSet queryAllRows(final String query, final Map<String, Object> params) {
     checkDatabaseIsOpen();
-    return (ResultSet) httpQueryWithRowLimit(databaseName, "sql", query, params,
+    return (ResultSet) httpQueryWithRowLimit(databaseSegment, "sql", query, params,
         (connection, response) -> createResultSet(response), UNLIMITED_ROWS);
   }
 
@@ -1410,7 +1447,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public List<JSONObject> getProgress() {
     checkDatabaseIsOpen();
     try {
-      final HttpRequest request = createRequestBuilder("GET", getUrl("progress", databaseName)).GET().build();
+      final HttpRequest request = createRequestBuilder("GET", getDatabaseUrl("progress")).GET().build();
       final HttpResponse<String> response = sendWithWatchdog(request);
 
       if (response.statusCode() != 200)
@@ -1423,6 +1460,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return operations;
     } catch (final RemoteException | SecurityException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RemoteException("Request interrupted", e);
     } catch (final Exception e) {
       throw new RemoteException("Error on requesting operation progress", e);
     }
@@ -1461,7 +1501,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // precision=ms is not optional: the endpoint defaults to nanoseconds, which would divide every timestamp
       // LineProtocolWriter emits by a million.
       final HttpRequest request = createRequestBuilder("POST",
-          getUrl("ts", databaseName) + "/write?precision=ms")
+          getDatabaseUrl("ts") + "/write?precision=ms")
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
           .header("Content-Type", "text/plain")
           .build();
@@ -1626,7 +1666,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final Object tagValue) {
     checkDatabaseIsOpen();
 
-    final StringBuilder url = new StringBuilder(getUrl("ts", databaseName)).append("/latest?type=")
+    final StringBuilder url = new StringBuilder(getDatabaseUrl("ts")).append("/latest?type=")
         .append(URLEncoder.encode(typeName, DatabaseFactory.getDefaultCharset()));
     if (tagName != null && !tagName.isBlank())
       url.append("&tag=").append(URLEncoder.encode(tagName + ":" + tagValue, DatabaseFactory.getDefaultCharset()));
@@ -1658,7 +1698,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   private JSONObject postToTimeSeriesEndpoint(final String endpoint, final JSONObject payload,
       final String operation) {
     try {
-      final HttpRequest request = createRequestBuilder("POST", getUrl("ts", databaseName) + "/" + endpoint)
+      final HttpRequest request = createRequestBuilder("POST", getDatabaseUrl("ts") + "/" + endpoint)
           .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1768,8 +1808,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     return builder;
   }
 
-  private String getUrl(final String command, final String databaseName) {
-    return getUrl(command) + "/" + databaseName;
+  /** The URL of a route that takes the database as its next path segment, {@code /api/v1/<command>/<database>}. */
+  private String getDatabaseUrl(final String command) {
+    return getUrl(command) + "/" + databaseSegment;
   }
 
   /**
@@ -1832,6 +1873,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return new JSONObject(response.body());
     } catch (final DatabaseOperationException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new DatabaseOperationException("Error on batch import", e);
     } catch (final Exception e) {
       throw new DatabaseOperationException("Error on batch import", e);
     }
@@ -1839,7 +1883,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   /** The {@code POST /api/v1/batch} URL with the caller's options rendered as its query string. */
   private String batchUrl(final Map<String, String> queryParams) {
-    final StringBuilder urlBuilder = new StringBuilder(getUrl("batch", databaseName));
+    final StringBuilder urlBuilder = new StringBuilder(getDatabaseUrl("batch"));
     if (queryParams != null && !queryParams.isEmpty()) {
       urlBuilder.append('?');
       boolean first = true;

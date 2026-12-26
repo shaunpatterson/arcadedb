@@ -1184,6 +1184,18 @@ public class TransactionContext implements Transaction {
       rollbackOnlyReason = reason;
   }
 
+  /**
+   * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
+   * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   */
+  public void failedHalfway(final String operation, final Throwable cause) {
+    if (statement == null)
+      setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
+    else
+      statement.nestedStatementFailed(cause);
+  }
+
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
   public String getRollbackOnlyReason() {
     return rollbackOnlyReason;
@@ -2131,9 +2143,10 @@ public class TransactionContext implements Transaction {
    * A conclusion that is neither a commit nor a rollback (a commit that failed past its point of no return, or whose WAL flush
    * failed: both fence the database) drops it, and so does a rollback run by another thread than the one that carries the
    * transaction - the registering one, or the one it was handed to with {@link #transferToCurrentThread()} - the sweep of a dead
-   * thread. A commit runs it on the thread that concludes the commit, as it runs the after-commit callbacks. Exceptions are
-   * logged and do not affect the outcome of the transaction or the other callbacks; an {@link Error} is not caught, as it is not by
-   * the after-commit callbacks.
+   * thread. The one that ends a transaction on behalf of its carrier takes it instead, to run it elsewhere
+   * ({@link #rollbackTakingOwedCallbacks()}, issue #13430). A commit runs it on the thread that concludes the commit, as it runs
+   * the after-commit callbacks. Exceptions are logged and do not affect the outcome of the transaction or the other callbacks; an
+   * {@link Error} is not caught, as it is not by the after-commit callbacks.
    *
    * @return true if the callback was registered, false if one is registered under {@code key} already
    */
@@ -2160,6 +2173,33 @@ public class TransactionContext implements Transaction {
   public void transferToCurrentThread() {
     if (afterCompletionCallbacks != null)
       afterCompletionOwner = Thread.currentThread();
+  }
+
+  /**
+   * Rolls the transaction back on behalf of the thread that carries it, and hands back the work the transaction owes whichever way
+   * it ends instead of running or dropping it (issue #13430). For the one that ends a transaction no thread carries any more: the
+   * transaction of a protocol session that expired, was terminated, or whose user is gone, rolled back by a timer or by the thread
+   * of another request. The samples such a session wrote to a TIMESERIES type are stored (#7410), so the refresh of the continuous
+   * aggregates over the type is owed as it is by any other rollback, but the calling thread is in the middle of work of its own and
+   * must not run it: the caller runs what is returned somewhere else, or drops it knowingly.
+   * <p>
+   * The caller holds the transaction exclusively (the lock of its session), as for {@link #transferToCurrentThread()}: no other
+   * thread works on it, and nothing else defers its callbacks. The sweep of a dead thread's transaction does not come here, and
+   * still drops them (see {@link #rollback()}).
+   *
+   * @return the work owed, to run once, or {@code null} when the transaction owed none
+   */
+  public Runnable rollbackTakingOwedCallbacks() {
+    transferToCurrentThread();
+    deferCallbacks();
+    final Runnable owed;
+    try {
+      rollback();
+    } finally {
+      // the deferral ends whatever happened to the rollback: the callbacks are deferred as its last step, so one that failed owes none
+      owed = takeDeferredCallbacks();
+    }
+    return owed;
   }
 
   /**
@@ -2497,6 +2537,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #checkRecordIsStillTheOneRead} for an update that waits for the commit. A record that is gone from the page is refused here
+   * and not at the commit: a record this transaction inserts can take its slot in between, and the commit would write the update of the
+   * deleted record over it. So is one a concurrent commit created on a page this transaction already held (#12644): its copy of the page
+   * has no slot to write it through, and the slot is free for an insert as soon as another commit deletes the record.
+   */
+  private static void checkQueuedUpdate(final LocalBucket bucket, final RID rid, final BasePage recordPage, final Record record) {
+    if (recordPage != null && !bucket.holdsRecordAt(rid, recordPage))
+      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was " + (bucket.isRecordHiddenByOwnPageImage(rid) ?
+          "created by a concurrent transaction after this one took its page" :
+          "deleted by a concurrent transaction") + ". Please retry the operation");
+    checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+  }
+
+  /**
    * Queues a record for the deferred write performed by {@link #commit1stPhase()}.
    * <p>
    * A dropped write (see {@code false} below) leaves two traces, both deliberate. {@code onBeforeUpdate} has already
@@ -2555,9 +2609,9 @@ public class TransactionContext implements Transaction {
       // by neither.
       final long fingerprint = bucket.offPageContentFingerprint(rid, recordPage, slotMerge);
       try {
-        checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+        checkQueuedUpdate(bucket, rid, recordPage, record);
       } catch (final ConcurrentModificationException e) {
-        if (isEdgeListOnlyWrite(record)) {
+        if (isEdgeListOnlyWrite(record) && bucket.holdsRecordAt(rid, recordPage)) {
           // #11498: a vertex whose edge-list head this transaction moved, and nothing else: the commit merges the move onto
           // whatever the concurrent transaction committed (mergeEdgeListHeads), and refuses it there if that is not possible
           if (staleEdgeListWrites == null)
@@ -5233,6 +5287,12 @@ public class TransactionContext implements Transaction {
     if (rollbackOnlyReason != null)
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
+
+    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
+    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back
+    if (statement != null && statement.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
+          + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has

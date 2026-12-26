@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -88,6 +89,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Property;
@@ -836,14 +838,17 @@ final class AggregationShortcutPlanner {
    *   seek, which a selective predicate on the source is better served by;</li>
    *   <li>the view is ready, not stale, and covers every vertex type the two labels can match, so enumerating its nodes
    *   finds every source the label scan would; with no label on the far end, it covers every vertex type (a
-   *   transaction holding changes the view cannot see gets no view at all from the registry).</li>
+   *   transaction holding changes the view cannot see gets no view at all from the registry);</li>
+   *   <li>the statement is not a branch of a UNION next to one that writes, whose nodes come from the records
+   *   (issue #15997).</li>
    * </ul>
    * The walk always starts from the outgoing end of the relationship, where every edge type keeps its adjacency.
    *
    * @return the step producing the pattern's rows, or null to keep the optimizer's plan
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
-    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
+    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null
+        || GraphViewPins.withholdsNodes(context))
       return null;
 
     MatchClause matchClause = null;
@@ -1535,7 +1540,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final TypeIndex index = type.getIndexByProperties(propertyName);
-    if (!(index instanceof RangeIndex) || !index.isReadyForQueries())
+    // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
+    if (!(index instanceof RangeIndex) || !index.isReadyForQueries() || WithoutKeyIndexes.isWithheld(index))
       return null;
     // The metadata is read once (issue #9332) and the whole check is guarded: a concurrent DROP INDEX can take the index
     // away between any two of these reads, and the planner then answers as it does for an index that is not there

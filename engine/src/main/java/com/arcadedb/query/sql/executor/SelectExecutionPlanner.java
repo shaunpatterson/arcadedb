@@ -32,6 +32,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexCursor;
@@ -1398,7 +1399,12 @@ public class SelectExecutionPlanner {
   }
 
   /**
-   * splits LET clauses in global (executed once) and local (executed once per record)
+   * splits LET clauses in global (executed once) and local (executed once per record).
+   * <p>
+   * A variable moved to the global LET is declared on the context right away, as {@link #handleGlobalLet} declares it later: it
+   * holds one value per execution, so the planning decisions that follow read it as early calculated. The aggregate split of the
+   * projection is one of them: {@code sum(id) * $x} with a global {@code $x} is an aggregate times a constant, not an aggregate
+   * mixed with a per-record value (issue #15401). An item of this LET that reads only global variables is global too.
    */
   private static void splitLet(final QueryPlanningInfo info, final CommandContext context) {
     if (info.perRecordLetClause != null && info.perRecordLetClause.getItems() != null) {
@@ -1408,11 +1414,13 @@ public class SelectExecutionPlanner {
         if (item.getExpression() != null && item.getExpression().isEarlyCalculated(context)) {
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getExpression());
+          context.declareScriptVariable(item.getVarName().getStringValue());
         } else if (item.getQuery() != null && !isCorrelated(item.getQuery(), info)) {
           // A QUERY THAT READS A PER-RECORD LET ($a, NOT ONLY $parent) IS CORRELATED TOO (ISSUE #14722). THE ITEMS ALREADY MOVED
           // TO THE GLOBAL LET ARE OUT OF THE CLAUSE, SO A QUERY READING ONLY THOSE STAYS GLOBAL
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getQuery(), -1);
+          context.declareScriptVariable(item.getVarName().getStringValue());
         }
       }
     }
@@ -2590,10 +2598,7 @@ public class SelectExecutionPlanner {
   private void handleIndexAsTarget(final SelectExecutionPlan result, final QueryPlanningInfo info,
       final IndexIdentifier indexIdentifier, final Set<String> filterClusters, final CommandContext context) {
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = indexTarget(indexName, context);
 
     List<Integer> filterClusterIds = null;
     if (filterClusters != null)
@@ -2641,20 +2646,40 @@ public class SelectExecutionPlanner {
       break;
     case VALUES:
     case VALUESASC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, true, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     case VALUESDESC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, false, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     }
+  }
+
+  /**
+   * The index an {@code index:}, {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} target names, for the
+   * SELECT, DELETE and TRAVERSE planners. An index that cannot be read as a target at all (the index of one bucket of a hash,
+   * full-text, geospatial or vector index, named directly) is the statement's error, refused as such instead of failing a cast
+   * (issue #15030).
+   */
+  static RangeIndex indexTarget(final String indexName, final CommandContext context) {
+    final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
+    if (index == null)
+      throw new SchemaException("Index not found: " + indexName);
+    if (index instanceof RangeIndex rangeIndex)
+      return rangeIndex;
+    throw new CommandSemanticException("Index " + indexName + " cannot be used as a target: it does not allow iteration");
+  }
+
+  /**
+   * The {@code indexvalues*:} targets walk the whole index in key order, which only an ordered index can do: any other is refused
+   * as the statement's error (a 400 over HTTP), the same way by every planner (issue #15030).
+   */
+  static void checkIteratesOnValues(final RangeIndex index, final String indexName) {
+    if (!index.supportsOrderedIterations())
+      throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {
@@ -5326,7 +5351,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -6713,7 +6738,7 @@ public class SelectExecutionPlanner {
     if (sortKey == null)
       return null;
     try {
-      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex()))
+      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex(), context))
         return null;
     } catch (final IndexException e) {
       logSkippedIndex(chosen.getIndex(), e);
@@ -6751,7 +6776,7 @@ public class SelectExecutionPlanner {
           nullsIndexed = false;
         final IndexSearchDescriptor candidate = buildIndexSearchDescriptor(context, index, block, type);
         if (candidate == null || !(candidate.keyCondition instanceof AndBlock key) || key.getSubBlocks().size() != 1
-            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index))
+            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index, context))
           continue;
         // the fewer properties the index holds, the more entries a page fits in
         if (walk == null || properties.size() < walkProperties) {
@@ -7048,9 +7073,10 @@ public class SelectExecutionPlanner {
         filterClusterIds = clazz.getBucketIds(true);
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
-          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
+      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7088,7 +7114,7 @@ public class SelectExecutionPlanner {
           return null;
 
       result = new ArrayList<>();
-      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, filterClusters, context));
+      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, clazz, filterClusters, context));
       if (optimumIndexSearchDescriptors.size() > 1) {
         result.add(new DistinctExecutionStep(context));
       }
@@ -7190,7 +7216,39 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
-  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
+  /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
+  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+  }
+
+  /**
+   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
+   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
+   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   */
+  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+    final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+      return false;
+    final List<BooleanExpression> slots = conditions.getSubBlocks();
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
+          || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      final Expression right = condition.getRight();
+      if (!right.isLiteral()) {
+        if (!isBareInputParameter(right))
+          // known only when the search runs
+          return true;
+        planDependsOnInputParameters = true;
+      }
+      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean keysCoverSort(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 
@@ -7290,7 +7348,7 @@ public class SelectExecutionPlanner {
   }
 
   private ExecutionStepInternal createParallelIndexFetch(final List<IndexSearchDescriptor> indexSearchDescriptors,
-      final Set<String> filterClusters, final CommandContext context) {
+      final DocumentType type, final Set<String> filterClusters, final CommandContext context) {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
@@ -7300,7 +7358,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7393,7 +7451,24 @@ public class SelectExecutionPlanner {
     if (allEquality && index.isUnique() && desc.getSubBlocks().size() == indexProperties.size())
       return null;
 
-    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter));
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), false);
+  }
+
+  /**
+   * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
+   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
+   * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
+   */
+  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+      final Set<String> filterBuckets) {
+    if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
+        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+      return null;
+    final AndBlock keyFilter = new AndBlock();
+    for (final BooleanExpression block : desc.getSubBlocks())
+      keyFilter.getSubBlocks().add(block.copy());
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), true);
   }
 
   /** The aggregate functions whose value does not depend on the order their rows arrive in. */
